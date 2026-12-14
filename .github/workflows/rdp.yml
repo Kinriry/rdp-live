@@ -1,0 +1,61 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Configure Windows User
+        env:
+          RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          net user Skyro "$env:RDP_PASS" /add /y
+          net localgroup administrators Skyro /add
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -Name "DisableCAD" -Value 1 -Type DWord
+
+      - name: Install & Configure RustDesk
+        env:
+          RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri "https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.msi" -OutFile "$env:TEMP\rustdesk.msi"
+          Start-Process msiexec.exe -ArgumentList "/i `"$env:TEMP\rustdesk.msi`" /qn /norestart" -Wait
+          Start-Sleep -Seconds 5
+          New-NetFirewallRule -DisplayName "RustDesk" -Direction Inbound -Program "C:\Program Files\RustDesk\rustdesk.exe" -Action Allow -ErrorAction SilentlyContinue | Out-Null
+          New-NetFirewallRule -DisplayName "RustDesk Out" -Direction Outbound -Program "C:\Program Files\RustDesk\rustdesk.exe" -Action Allow -ErrorAction SilentlyContinue | Out-Null
+          & "C:\Program Files\RustDesk\rustdesk.exe" --password "$env:RDP_PASS" | Out-Null
+          Restart-Service -Name "RustDeskService" -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+
+      - name: Maintain Connection
+        run: |
+          $id = ""
+          for ($i = 0; $i -lt 10; $i++) {
+            $id = (& "C:\Program Files\RustDesk\rustdesk.exe" --get-id | Out-String).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($id)) { break }
+            Start-Sleep -Seconds 3
+          }
+          if ([string]::IsNullOrWhiteSpace($id)) {
+            $toml = Get-ChildItem -Path "C:\Windows\ServiceProfiles", "C:\Windows\System32\config\systemprofile", "C:\Users" -Filter "RustDesk*.toml" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($toml) {
+              $match = Select-String -Path $toml.FullName -Pattern 'id\s*=\s*"([^"]+)"'
+              if ($match) { $id = $match.Matches.Groups[1].Value }
+            }
+          }
+          Write-Host "`n=== RUSTDESK ACCESS ==="
+          Write-Host "RustDesk ID : $id"
+          Write-Host "Password    : (Sesuai GitHub Secret)"
+          Write-Host "Windows User: Skyro"
+          Write-Host "======================="
+          Write-Host "[$(Get-Date)] Active - Klik Cancel workflow di GitHub untuk mematikan"
+          while ($true) {
+            $svc = Get-Service -Name "RustDeskService" -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -ne 'Running') {
+              Start-Service -Name "RustDeskService" -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 30
+          }
