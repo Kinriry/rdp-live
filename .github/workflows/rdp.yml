@@ -2,6 +2,16 @@ name: RDP
 
 on:
   workflow_dispatch:
+    inputs:
+      durasi_menit:
+        description: 'Durasi RDP menyala jika dijalankan manual (menit)'
+        required: true
+        default: '180'
+  schedule:
+    # 12:00 WIB setiap hari (05:00 UTC) -> 15 menit sebelum live 12:15 WIB
+    - cron: '0 5 * * *'
+    # Senin 23:30 WIB (Senin 16:30 UTC) -> 15 menit sebelum live 23:45 WIB
+    - cron: '30 16 * * 1'
 
 jobs:
   secure-rdp:
@@ -31,7 +41,12 @@ jobs:
           Restart-Service -Name "RustDeskService" -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 5
 
-      - name: Maintain Connection
+      - name: Maintain Connection & Notify Telegram
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          DURASI_MANUAL: ${{ inputs.durasi_menit }}
         run: |
           $id = ""
           for ($i = 0; $i -lt 10; $i++) {
@@ -46,13 +61,58 @@ jobs:
               if ($match) { $id = $match.Matches.Groups[1].Value }
             }
           }
+
+          $nowWib = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, "SE Asia Standard Time")
+          if ($env:EVENT_NAME -eq "schedule") {
+            if ($nowWib.Hour -ge 11 -and $nowWib.Hour -lt 15) {
+              $stopWib = $nowWib.Date.AddHours(14).AddMinutes(55)
+            } elseif ($nowWib.Hour -ge 22) {
+              $stopWib = $nowWib.Date.AddDays(1).AddHours(0).AddMinutes(55)
+            } else {
+              $stopWib = $nowWib.AddHours(3)
+            }
+          } else {
+            $mins = if ([string]::IsNullOrWhiteSpace($env:DURASI_MANUAL)) { 180 } else { [int]$env:DURASI_MANUAL }
+            $stopWib = $nowWib.AddMinutes($mins)
+          }
+
+          $stopStr = $stopWib.ToString("dd MMM yyyy HH:mm") + " WIB"
+
           Write-Host "`n=== RUSTDESK ACCESS ==="
           Write-Host "RustDesk ID : $id"
-          Write-Host "Password    : (Sesuai GitHub Secret)"
-          Write-Host "Windows User: Skyro"
+          Write-Host "Auto-Stop   : $stopStr"
           Write-Host "======================="
-          Write-Host "[$(Get-Date)] Active - Klik Cancel workflow di GitHub untuk mematikan"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:TG_TOKEN) -and -not [string]::IsNullOrWhiteSpace($env:TG_CHAT)) {
+            $msg = "RDP Siaran Aktif`n`nRustDesk ID: <code>$id</code>`nUser Windows: Skyro`nMati Otomatis: $stopStr"
+            $uri = "https://api.telegram.org/bot$($env:TG_TOKEN)/sendMessage"
+            $body = @{
+              chat_id    = $env:TG_CHAT
+              text       = $msg
+              parse_mode = "HTML"
+            }
+            try {
+              Invoke-RestMethod -Uri $uri -Method Post -Body $body | Out-Null
+              Write-Host "Notifikasi RustDesk ID terkirim ke Telegram."
+            } catch {
+              Write-Host "Gagal mengirim ke Telegram: $_"
+            }
+          }
+
           while ($true) {
+            $currentWib = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, "SE Asia Standard Time")
+            if ($currentWib -ge $stopWib) {
+              Write-Host "[$($currentWib.ToString('HH:mm:ss')) WIB] Waktu siaran selesai. Mematikan RDP otomatis..."
+              if (-not [string]::IsNullOrWhiteSpace($env:TG_TOKEN) -and -not [string]::IsNullOrWhiteSpace($env:TG_CHAT)) {
+                try {
+                  Invoke-RestMethod -Uri "https://api.telegram.org/bot$($env:TG_TOKEN)/sendMessage" -Method Post -Body @{
+                    chat_id = $env:TG_CHAT
+                    text    = "Sesi RDP telah dimatikan otomatis sesuai jadwal ($stopStr)."
+                  } | Out-Null
+                } catch {}
+              }
+              break
+            }
             $svc = Get-Service -Name "RustDeskService" -ErrorAction SilentlyContinue
             if ($svc -and $svc.Status -ne 'Running') {
               Start-Service -Name "RustDeskService" -ErrorAction SilentlyContinue
